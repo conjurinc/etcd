@@ -70,10 +70,10 @@ test-grpcproxy-e2e: build
 test-e2e-release: build
 	PASSES="release e2e" ./scripts/test.sh $(GO_TEST_FLAGS)
 
-# When we release the first 3.7.0-alpha.0, we can remove `VERSION="3.7.99"` below.
+# When we release the first 3.8.0-alpha.0, we can remove `VERSION="3.8.99"` below.
 .PHONY: test-release
 test-release:
-	PASSES="release_tests" VERSION="3.7.99" ./scripts/test.sh $(GO_TEST_FLAGS)
+	PASSES="release_tests" VERSION="3.8.99" ./scripts/test.sh $(GO_TEST_FLAGS)
 
 .PHONY: test-robustness
 test-robustness:
@@ -82,6 +82,10 @@ test-robustness:
 .PHONY: test-coverage
 test-coverage:
 	COVERDIR=covdir PASSES="build cov" ./scripts/test.sh $(GO_TEST_FLAGS)
+
+.PHONY: test-devcontainer
+test-devcontainer:
+	./scripts/test/devcontainer.sh
 
 .PHONY: upload-coverage-report
 upload-coverage-report:
@@ -99,47 +103,51 @@ fuzz:
 verify: verify-bom verify-lint verify-dep verify-shellcheck verify-mod-tidy \
 	verify-shellws verify-proto-annotations verify-genproto verify-yamllint \
 	verify-markdown-marker verify-go-versions verify-gomodguard \
-	verify-go-workspace
+	verify-go-workspace verify-grpc-experimental
 
 .PHONY: fix
-fix: fix-mod-tidy fix-bom fix-lint fix-yamllint sync-toolchain-directive \
+fix: fix-mod-tidy fix-dep fix-bom fix-lint fix-yamllint sync-toolchain-directive \
 	update-go-workspace fix-shell-ws
 
 .PHONY: verify-bom
 verify-bom:
-	PASSES="bom" ./scripts/test.sh
+	./scripts/verify/bom.sh
 
 .PHONY: fix-bom
 fix-bom:
-	./scripts/updatebom.sh
+	./scripts/fix/bom.sh
 
 .PHONY: verify-dep
 verify-dep:
-	PASSES="dep" ./scripts/test.sh
+	./scripts/verify/dep.sh
+
+.PHONY: fix-dep
+fix-dep: fix-mod-tidy
+	./scripts/fix/dep.sh
 
 .PHONY: verify-lint
 verify-lint: install-golangci-lint
-	PASSES="lint" ./scripts/test.sh
+	./scripts/verify/lint.sh
 
 .PHONY: fix-lint
 fix-lint: install-golangci-lint
-	PASSES="lint_fix" ./scripts/test.sh
+	./scripts/fix/lint.sh
 
 .PHONY: verify-shellcheck
 verify-shellcheck:
-	PASSES="shellcheck" ./scripts/test.sh
+	./scripts/verify/shellcheck.sh
 
 .PHONY: verify-mod-tidy
 verify-mod-tidy:
-	PASSES="mod_tidy" ./scripts/test.sh
+	./scripts/verify/mod_tidy.sh
 
 .PHONY: fix-mod-tidy
 fix-mod-tidy:
-	PASSES="mod_tidy_fix" ./scripts/test.sh
+	./scripts/fix/mod-tidy.sh
 
 .PHONY: verify-shellws
 verify-shellws:
-	PASSES="shellws" ./scripts/test.sh
+	./scripts/verify/shellws.sh
 
 .PHONY: fix-shell-ws
 fix-shell-ws:
@@ -151,25 +159,15 @@ verify-proto-annotations:
 
 .PHONY: verify-genproto
 verify-genproto:
-	PASSES="genproto" ./scripts/test.sh
+	./scripts/verify/genproto.sh
 
 .PHONY: verify-yamllint
 verify-yamllint:
-ifeq (, $(shell command -v yamllint))
-	@echo "Installing yamllint..."
-	tmpdir=$$(mktemp -d); \
-	trap "rm -rf $$tmpdir" EXIT; \
-	python3 -m venv $$tmpdir; \
-	$$tmpdir/bin/python3 -m pip install yamllint; \
-	$$tmpdir/bin/yamllint --config-file tools/.yamllint .
-else
-	@echo "yamllint already installed..."
-	yamllint --config-file tools/.yamllint .
-endif
+	./scripts/verify/yamllint.sh
 
 .PHONY: verify-markdown-marker
 verify-markdown-marker:
-	PASSES="markdown_marker" ./scripts/test.sh
+	./scripts/verify/markdown-marker.sh
 
 .PHONY: fix-yamllint
 fix-yamllint:
@@ -214,19 +212,23 @@ clean:
 
 .PHONY: verify-go-versions
 verify-go-versions:
-	./scripts/verify_go_versions.sh
+	./scripts/verify/go_versions.sh
 
 .PHONY: verify-gomodguard
 verify-gomodguard:
-	PASSES="gomodguard" ./scripts/test.sh
+	./scripts/verify/gomodguard.sh
 
 .PHONY: verify-go-workspace
 verify-go-workspace:
-	PASSES="go_workspace" ./scripts/test.sh
+	./scripts/verify/go-workspace.sh
+
+.PHONY: verify-grpc-experimental
+verify-grpc-experimental:
+	./scripts/verify/grpc_experimental.sh
 
 .PHONY: sync-toolchain-directive
 sync-toolchain-directive:
-	./scripts/sync_go_toolchain_directive.sh
+	./scripts/fix/sync_go_toolchain_directive.sh
 
 .PHONY: markdown-diff-lint
 markdown-diff-lint:

@@ -51,17 +51,17 @@ func startRemote(tr *Transport, urls types.URLs, id types.ID) *remote {
 	}
 }
 
-func (g *remote) send(m raftpb.Message) {
+func (g *remote) send(m *raftpb.Message) {
 	select {
 	case g.pipeline.msgc <- m:
 	default:
 		if g.status.isActive() {
 			if g.lg != nil {
 				g.lg.Warn(
-					"dropped internal Raft message since sending buffer is full (overloaded network)",
-					zap.String("message-type", m.Type.String()),
+					"dropped internal Raft message since sending buffer is full",
+					zap.String("message-type", m.GetType().String()),
 					zap.String("local-member-id", g.localID.String()),
-					zap.String("from", types.ID(m.From).String()),
+					zap.String("from", types.ID(m.GetFrom()).String()),
 					zap.String("remote-peer-id", g.id.String()),
 					zap.Bool("remote-peer-active", g.status.isActive()),
 				)
@@ -69,16 +69,16 @@ func (g *remote) send(m raftpb.Message) {
 		} else {
 			if g.lg != nil {
 				g.lg.Warn(
-					"dropped Raft message since sending buffer is full (overloaded network)",
-					zap.String("message-type", m.Type.String()),
+					"dropped Raft message since sending buffer is full",
+					zap.String("message-type", m.GetType().String()),
 					zap.String("local-member-id", g.localID.String()),
-					zap.String("from", types.ID(m.From).String()),
+					zap.String("from", types.ID(m.GetFrom()).String()),
 					zap.String("remote-peer-id", g.id.String()),
 					zap.Bool("remote-peer-active", g.status.isActive()),
 				)
 			}
 		}
-		sentFailures.WithLabelValues(types.ID(m.To).String()).Inc()
+		sentFailures.WithLabelValues(types.ID(m.GetTo()).String()).Inc()
 	}
 }
 

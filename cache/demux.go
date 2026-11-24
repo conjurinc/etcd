@@ -24,20 +24,22 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-type demux struct {
+type Demux struct {
 	mu sync.RWMutex
 	// activeWatchers & laggingWatchers hold the first revision the watcher still needs (nextRev).
 	activeWatchers  map[*watcher]int64
 	laggingWatchers map[*watcher]int64
 	resyncInterval  time.Duration
-	// Range of revisions maintained for demux operations, inclusive. Broader than history as event revision is not contious.
+	// Range of revisions maintained for demux operations, inclusive. Broader than history as event revision is not continuous.
 	// maxRev tracks highest seen revision; minRev sets watcher compaction threshold (updated to evictedRev+1 on history overflow)
 	minRev, maxRev int64
 	// History stores events within [minRev, maxRev].
 	history ringBuffer[[]*clientv3.Event]
+	// resynced is used to notify that resync loop was completed.
+	resynced *notifier
 }
 
-func NewDemux(ctx context.Context, wg *sync.WaitGroup, historyWindowSize int, resyncInterval time.Duration) *demux {
+func NewDemux(ctx context.Context, wg *sync.WaitGroup, historyWindowSize int, resyncInterval time.Duration) *Demux {
 	d := newDemux(historyWindowSize, resyncInterval)
 	wg.Add(1)
 	go func() {
@@ -47,17 +49,18 @@ func NewDemux(ctx context.Context, wg *sync.WaitGroup, historyWindowSize int, re
 	return d
 }
 
-func newDemux(historyWindowSize int, resyncInterval time.Duration) *demux {
-	return &demux{
+func newDemux(historyWindowSize int, resyncInterval time.Duration) *Demux {
+	return &Demux{
 		activeWatchers:  make(map[*watcher]int64),
 		laggingWatchers: make(map[*watcher]int64),
 		history:         *newRingBuffer(historyWindowSize, func(batch []*clientv3.Event) int64 { return batch[0].Kv.ModRevision }),
 		resyncInterval:  resyncInterval,
+		resynced:        newNotifier(),
 	}
 }
 
 // resyncLoop periodically tries to catch lagging watchers up by replaying events from History.
-func (d *demux) resyncLoop(ctx context.Context) {
+func (d *Demux) resyncLoop(ctx context.Context) {
 	timer := time.NewTimer(d.resyncInterval)
 	defer timer.Stop()
 
@@ -67,12 +70,18 @@ func (d *demux) resyncLoop(ctx context.Context) {
 			return
 		case <-timer.C:
 			d.resyncLaggingWatchers()
+			d.resynced.notify()
 			timer.Reset(d.resyncInterval)
 		}
 	}
 }
 
-func (d *demux) Register(w *watcher, startingRev int64) {
+// WaitForNextResync blocks until the next resync loop iteration is complete.
+func (d *Demux) WaitForNextResync(ctx context.Context) error {
+	return d.resynced.wait(ctx)
+}
+
+func (d *Demux) Register(w *watcher, startingRev int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -97,7 +106,7 @@ func (d *demux) Register(w *watcher, startingRev int64) {
 	}
 }
 
-func (d *demux) Unregister(w *watcher) {
+func (d *Demux) Unregister(w *watcher) {
 	func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -107,7 +116,7 @@ func (d *demux) Unregister(w *watcher) {
 	w.Stop()
 }
 
-func (d *demux) Init(minRev int64) {
+func (d *Demux) Init(minRev int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if minRev == 0 {
@@ -133,7 +142,7 @@ func (d *demux) Init(minRev int64) {
 	d.minRev = minRev
 }
 
-func (d *demux) Broadcast(resp clientv3.WatchResponse) error {
+func (d *Demux) Broadcast(resp clientv3.WatchResponse) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.minRev == 0 {
@@ -148,13 +157,46 @@ func (d *demux) Broadcast(resp clientv3.WatchResponse) error {
 	return nil
 }
 
-func (d *demux) LatestRev() int64 {
+func (d *Demux) LatestRev() int64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.maxRev
 }
 
-func (d *demux) updateStoreLocked(resp clientv3.WatchResponse) {
+func (d *Demux) BroadcastProgress() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.maxRev == 0 {
+		return
+	}
+	resp := clientv3.WatchResponse{
+		Header: &etcdserverpb.ResponseHeader{
+			Revision: d.maxRev,
+		},
+	}
+	for w := range d.activeWatchers {
+		w.enqueueResponse(resp)
+	}
+}
+
+func (d *Demux) BroadcastProgressTo(w *watcher) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.maxRev == 0 {
+		return
+	}
+	if _, active := d.activeWatchers[w]; !active {
+		return
+	}
+	resp := clientv3.WatchResponse{
+		Header: &etcdserverpb.ResponseHeader{
+			Revision: d.maxRev,
+		},
+	}
+	w.enqueueResponse(resp)
+}
+
+func (d *Demux) updateStoreLocked(resp clientv3.WatchResponse) {
 	if resp.IsProgressNotify() {
 		d.maxRev = resp.Header.Revision
 		return
@@ -184,7 +226,7 @@ func (d *demux) updateStoreLocked(resp clientv3.WatchResponse) {
 	d.maxRev = events[len(events)-1].Kv.ModRevision
 }
 
-func (d *demux) broadcastLocked(resp clientv3.WatchResponse) {
+func (d *Demux) broadcastLocked(resp clientv3.WatchResponse) {
 	switch {
 	case resp.IsProgressNotify():
 		d.broadcastProgressLocked(resp.Header.Revision)
@@ -194,13 +236,13 @@ func (d *demux) broadcastLocked(resp clientv3.WatchResponse) {
 	}
 }
 
-func (d *demux) broadcastProgressLocked(progressRev int64) {
+func (d *Demux) broadcastProgressLocked(progressRev int64) {
 	for w, nextRev := range d.activeWatchers {
 		if nextRev >= progressRev {
 			continue
 		}
 		resp := clientv3.WatchResponse{
-			Header: etcdserverpb.ResponseHeader{
+			Header: &etcdserverpb.ResponseHeader{
 				Revision: progressRev,
 			},
 		}
@@ -210,7 +252,7 @@ func (d *demux) broadcastProgressLocked(progressRev int64) {
 	}
 }
 
-func (d *demux) broadcastEventsLocked(events []*clientv3.Event) {
+func (d *Demux) broadcastEventsLocked(events []*clientv3.Event) {
 	firstRev := events[0].Kv.ModRevision
 	lastRev := events[len(events)-1].Kv.ModRevision
 
@@ -245,13 +287,13 @@ func (d *demux) broadcastEventsLocked(events []*clientv3.Event) {
 }
 
 // Purge stops all watchers and rebase history on watch errors
-func (d *demux) Purge() {
+func (d *Demux) Purge() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.purge()
 }
 
-func (d *demux) purge() {
+func (d *Demux) purge() {
 	d.maxRev = 0
 	d.minRev = 0
 	d.history.RebaseHistory()
@@ -267,13 +309,13 @@ func (d *demux) purge() {
 
 // Compact is called when etcd reports a compaction at compactRev to rebase history;
 // it keeps provably-too-old watchers for later cancellation, stops others, and clients should resubscribe.
-func (d *demux) Compact(compactRev int64) {
+func (d *Demux) Compact(compactRev int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.purge()
 }
 
-func (d *demux) resyncLaggingWatchers() {
+func (d *Demux) resyncLaggingWatchers() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -303,7 +345,7 @@ func (d *demux) resyncLaggingWatchers() {
 		// Send progress to just resync.
 		if resyncSuccess {
 			resp := clientv3.WatchResponse{
-				Header: etcdserverpb.ResponseHeader{Revision: d.maxRev},
+				Header: &etcdserverpb.ResponseHeader{Revision: d.maxRev},
 			}
 			if d.maxRev > nextRev && w.enqueueResponse(resp) {
 				nextRev = d.maxRev + 1
@@ -313,5 +355,36 @@ func (d *demux) resyncLaggingWatchers() {
 		} else {
 			d.laggingWatchers[w] = nextRev
 		}
+	}
+}
+
+func newNotifier() *notifier {
+	return &notifier{
+		ch: make(chan struct{}),
+	}
+}
+
+type notifier struct {
+	mu sync.RWMutex
+	ch chan struct{}
+}
+
+func (n *notifier) notify() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	previous := n.ch
+	n.ch = make(chan struct{})
+	close(previous)
+}
+
+func (n *notifier) wait(ctx context.Context) error {
+	n.mu.RLock()
+	ch := n.ch
+	n.mu.RUnlock()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
